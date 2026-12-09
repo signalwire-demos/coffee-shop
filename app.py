@@ -9,6 +9,14 @@ from fastapi.responses import JSONResponse
 from signalwire.rest import RestClient
 import catalog
 import state
+
+# Dokku sets APP_URL to the app's public https URL but not SWML_PROXY_URL_BASE,
+# which is the one the SDK builds its webhook URLs from. Fall back to it here,
+# before the agent is constructed, so a deploy needs no per-app config.
+if not os.getenv("SWML_PROXY_URL_BASE") and os.getenv("APP_URL"):
+    os.environ["SWML_PROXY_URL_BASE"] = os.environ["APP_URL"]
+
+
 class CoffeeShopAgent(AgentBase):
     def __init__(self):
         super().__init__(
@@ -533,7 +541,8 @@ def _public_url():
     base = os.getenv("SWML_PROXY_URL_BASE", "").rstrip("/")
     if not base:
         return ""
-    user = os.getenv("SWML_BASIC_AUTH_USER", "")
+    # Same default the SDK uses when only the password is set.
+    user = os.getenv("SWML_BASIC_AUTH_USER") or "signalwire"
     password = os.getenv("SWML_BASIC_AUTH_PASSWORD", "")
     if user and password:
         from urllib.parse import quote, urlsplit, urlunsplit
