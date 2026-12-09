@@ -5,6 +5,15 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, closed]
 
+# The repo's default token is read-only. The shared workflow comments the
+# preview URL on the PR and records deployments with this token, so it needs
+# these written out; without them that step fails with a 403.
+permissions:
+  contents: read
+  pull-requests: write
+  deployments: write
+  statuses: write
+
 concurrency:
   group: preview-${{ github.event.pull_request.number }}
 
