@@ -36,8 +36,10 @@ COPY requirements.txt .
 ADD https://pypi.org/pypi/signalwire-sdk/json /tmp/sdk-release.json
 RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
-ENV PORT=3000
-EXPOSE 3000
+# 5000 matches what Dokku proxies to, so the port the app reads and the port
+# the proxy targets cannot disagree. Locally, PORT can still be overridden.
+ENV PORT=5000
+EXPOSE 5000
 # Single worker on purpose: per-call order state in state.py is in-process,
 # so a second worker would serve calls that cannot see the order.
 CMD ["python", "app.py"]
