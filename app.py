@@ -564,7 +564,11 @@ def _register_handler():
         _handler["error"] = "SWML_PROXY_URL_BASE not set — the browser needs a publicly reachable agent URL"
         return
     try:
-        name = "CoffeeShopAgent"
+        # The handler is found by name and repointed at this instance, so two
+        # deployments in one space must not share a name or the last one to
+        # load takes the other's address. Dokku sets AGENT_NAME per app
+        # (coffee-shop, coffee-shop-pr-2, ...); a local run keeps the old name.
+        name = os.getenv("AGENT_NAME") or "CoffeeShopAgent"
         existing = None
         for h in client.fabric.swml_webhooks.list().get("data", []):
             nested = h.get("swml_webhook") or {}
