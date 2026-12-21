@@ -26,6 +26,10 @@ class CoffeeShopAgent(AgentBase):
             port=int(os.getenv("PORT", "3000")),
             signing_key=os.getenv("SIGNALWIRE_SIGNING_KEY") or None,
         )
+
+        # Pinned so every demo in the fleet answers on the same model.
+        # Unset would mean the platform chooses, which can differ per call.
+        self.set_params({"ai_model": "gpt-6-luna"})
         self.set_post_prompt("Summarise the call in two sentences: what the caller ordered, anything you could not do, and how it ended.")
         # If the AI session ends with the call still up, nothing hangs it up
         # and the caller sits on an open line. On the SDK's production
