@@ -7,8 +7,37 @@ import threading
 from signalwire import AgentBase, AgentServer, FunctionResult
 from fastapi.responses import JSONResponse
 from signalwire.rest import RestClient
+from signalwire.core.semantic_gate import SemanticGate
 import catalog
 import state
+
+
+def spoken_result(response):
+    """A tool result the model must answer in words before it calls a tool again.
+
+    Without it the model may call another tool straight after a result, with
+    nobody speaking: ring up an order, add a donation, record a name. With
+    back_to_back_functions(False) the next request goes out with tool_choice
+    "none", so the result is spoken and the next tool waits for the caller.
+    The platform keeps the setting for the rest of the call.
+    """
+    return FunctionResult(response).back_to_back_functions(False)
+
+
+def added_result(response):
+    """add_to_order's result when an item went on the order.
+
+    A caller who names three items needs three add_to_order calls before
+    anything is confirmed, so after an item is added the model may call one
+    more tool before it speaks. back_to_back_functions(True) allows that one
+    call while chaining is off; the next tool's own result decides again.
+    """
+    return FunctionResult(response).back_to_back_functions(True)
+
+
+def refused(name, why):
+    """What the model gets when a gate stops a tool: it was not run, and why."""
+    return FunctionResult(f"{name} was not run: {why}").back_to_back_functions(False)
 
 # Dokku sets APP_URL to the app's public https URL but not SWML_PROXY_URL_BASE,
 # which is the one the SDK builds its webhook URLs from. Fall back to it here,
@@ -69,7 +98,7 @@ class CoffeeShopAgent(AgentBase):
         state.note_name(call_id, args.get("name"))
         given_name = (args.get("name") or "").strip()
         if not given_name:
-            _r = FunctionResult("Sorry, I did not catch the name. What is it?")  # refusal
+            _r = spoken_result("Sorry, I did not catch the name. What is it?")  # refusal
             _r.swml_user_event(state.event(call_id, "get_name", _r.response, refused=True, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
             return _r
         # A recorded call shows this firing twice, seven seconds apart, and
@@ -84,7 +113,7 @@ class CoffeeShopAgent(AgentBase):
         else:
             spoken = (f"Thanks {given_name}, I have got that on the ticket. "
                       f"What can I get you?")
-        _r = FunctionResult(spoken)
+        _r = spoken_result(spoken)
         _r.swml_user_event(state.event(call_id, "get_name", _r.response, refused=False, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
         return _r
 
@@ -110,7 +139,7 @@ class CoffeeShopAgent(AgentBase):
                 f" Drinks are priced by {opt_key}: a {priced[0]['name']} is "
                 + ", ".join(f"{v} at ${p:.2f}" for v, p in spread) + "."
             )
-        result = FunctionResult(
+        result = spoken_result(
             f"We have {catalog.menu_summary()}.{note} What can I get you?"
         )
         result.update_global_data({
@@ -140,6 +169,25 @@ class CoffeeShopAgent(AgentBase):
             },
             "required": ["drink"],
         },
+        # Every tool is offered from the first turn, so the model could answer
+        # its own greeting with an item nobody ordered. The gate asks a
+        # decision model, before the platform runs add_to_order, whether the
+        # caller asked for this item. A caller who names three things and is
+        # then asked which size has answered with a size, not the items, so an
+        # earlier turn counts while the assistant is still working through it.
+        gates=[SemanticGate(
+            "In `conversation`, did the caller ask for the item given as "
+            "`drink` in `proposed_function`, by naming it or by saying yes "
+            "when the assistant offered or read back exactly that item? Count "
+            "the caller's most recent turn, and an earlier turn only while the "
+            "assistant has been asking follow-up questions about the items "
+            "named in it, such as which size.",
+            threshold=0.8,
+            on_fail=refused("add_to_order", "the caller hasn't asked for that item."),
+            true_means="The caller asked for this item in their latest turn, or in the order they are still giving.",
+            false_means="The caller hasn't spoken, or hasn't asked for this item, or only the assistant suggested it.",
+            id="caller_asked_for_item",
+        )],
     )
     def add_to_order(self, args, raw_data):
         """Add an item. Drinks are priced by size, so pass size for drinks; pass quantity for more than one. Use every time the caller names something they want, once per item. (generated: add behaviour)."""
@@ -156,19 +204,19 @@ class CoffeeShopAgent(AgentBase):
         if confidence == "off_menu":
             lack, instead = catalog.off_menu(raw_item)
             if instead is not None and catalog.is_donation(instead):
-                _r = FunctionResult(  # refusal
+                _r = spoken_result(  # refusal
                     f"We do not have {lack}, but the cookies and the water "
                     f"jug both go to {catalog.DONATION_CAUSE}. Would you like "
                     f"to donate? {catalog.donation_choices()}."
                 )
             elif instead is not None:
-                _r = FunctionResult(  # refusal
+                _r = spoken_result(  # refusal
                     f"Sorry, we do not do {lack}. The nearest thing we have "
                     f"is our {instead['name']} at "
                     f"{catalog.spoken_prices(instead)}. Would you like that?"
                 )
             else:
-                _r = FunctionResult(  # refusal
+                _r = spoken_result(  # refusal
                     f"Sorry, we do not do {lack} at all -- we are just coffee "
                     f"and pastries. We have {catalog.menu_summary()}. What can "
                     f"I get you?"
@@ -180,7 +228,7 @@ class CoffeeShopAgent(AgentBase):
         # for instead is a donation, and that is a separate tool with a fixed
         # set of amounts -- never an open ended "how much?".
         if catalog.is_donation(item):
-            _r = FunctionResult(
+            _r = spoken_result(
                 f"The water is free, help yourself. If you would like to "
                 f"chip in for {catalog.DONATION_CAUSE}, we take "
                 f"{catalog.donation_choices()} -- no pressure either way."
@@ -193,7 +241,7 @@ class CoffeeShopAgent(AgentBase):
         if item is None:
             if confidence == "ambiguous":
                 names = " or ".join(c["name"] for c in catalog.matches_for(raw_item)[:3])
-                _r = FunctionResult(f"Did you mean {names}?")  # refusal
+                _r = spoken_result(f"Did you mean {names}?")  # refusal
                 _r.swml_user_event(state.event(call_id, "add_to_order", _r.response, refused=True, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
                 return _r
             # Not on the menu: name the closest thing rather than reciting the
@@ -202,21 +250,21 @@ class CoffeeShopAgent(AgentBase):
             if close:
                 alt = close[0]
                 also = f", or the {close[1]['name']}" if len(close) > 1 else ""
-                _r = FunctionResult(  # refusal
+                _r = spoken_result(  # refusal
                     f"Sorry, we do not do {raw_item}. The closest is our "
                     f"{alt['name']} at {catalog.spoken_prices(alt)}{also}. "
                     f"Would you like that instead?"
                 )
                 _r.swml_user_event(state.event(call_id, "add_to_order", _r.response, refused=True, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
                 return _r
-            _r = FunctionResult(  # refusal
+            _r = spoken_result(  # refusal
                 f"Sorry, we do not do {raw_item}. We have {catalog.menu_summary()}. "
                 f"What can I get you?"
             )
             _r.swml_user_event(state.event(call_id, "add_to_order", _r.response, refused=True, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
             return _r
         if confidence == 'fuzzy':
-            _r = FunctionResult(  # refusal
+            _r = spoken_result(  # refusal
                 f"Just to check - did you want the {item['name']}?"
             )
             _r.swml_user_event(state.event(call_id, "add_to_order", _r.response, refused=True, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
@@ -231,7 +279,7 @@ class CoffeeShopAgent(AgentBase):
                 "%s $%.2f" % (a, item["price"] + prices.get(a, 0.0))
                 for a in allowed
             )
-            _r = FunctionResult(  # refusal
+            _r = spoken_result(  # refusal
                 f"We do not have {given_opt} for size. "
                 f"We have {allowed_text}. Which would you like?"
             )
@@ -243,7 +291,7 @@ class CoffeeShopAgent(AgentBase):
                 "%s $%.2f" % (a, item["price"] + prices.get(a, 0.0))
                 for a in allowed
             )
-            _r = FunctionResult(  # refusal
+            _r = spoken_result(  # refusal
                 "What size for the %s? We have %s."
                 % (item["name"], choice_text)
             )
@@ -256,7 +304,7 @@ class CoffeeShopAgent(AgentBase):
         signature = f"add:{item['sku']}:{chosen}:{qty}"
         replay = state.duplicate_response(call_id, signature)
         if replay:
-            _r = FunctionResult(replay)
+            _r = added_result(replay)
             _r.swml_user_event(state.event(call_id, "add_to_order", _r.response, refused=False, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
             return _r
 
@@ -273,7 +321,7 @@ class CoffeeShopAgent(AgentBase):
             f"That is {state.summary(new_state)}, ${running:.2f} so far. Anything else?"
         )
         state.remember(call_id, signature, spoken)
-        result = FunctionResult(spoken)
+        result = added_result(spoken)
         result.update_global_data({
             "order_summary": state.summary(new_state),
             "order_total": f"{running:.2f}",
@@ -335,7 +383,7 @@ class CoffeeShopAgent(AgentBase):
                 f"Removed one {item['name']}. "
                 f"You now have {state.summary(new_state)}, ${running:.2f}."
             )
-        result = FunctionResult(spoken)
+        result = spoken_result(spoken)
         result.update_global_data({
             "order_summary": state.summary(new_state),
             "order_total": f"{running:.2f}",
@@ -364,6 +412,19 @@ class CoffeeShopAgent(AgentBase):
             },
             "required": ["amount"],
         },
+        # The amount is the caller's to choose, and donate is offered from
+        # the first turn, before the caller has said anything.
+        gates=[SemanticGate(
+            "In `conversation`, did the caller's most recent turn choose the "
+            "donation amount given as `amount` in `proposed_function`, either "
+            "by saying it, or by agreeing when the assistant had just asked "
+            "them to confirm exactly that amount?",
+            threshold=0.8,
+            on_fail=refused("donate", "the caller hasn't chosen that amount."),
+            true_means="The caller named this amount, or said yes to the assistant reading it back.",
+            false_means="The caller hasn't spoken since being asked, or named or agreed to a different amount, or none.",
+            id="caller_chose_amount",
+        )],
     )
     def donate(self, args, raw_data):
         """Add a fixed-tier donation for cat food and litter."""
@@ -383,7 +444,7 @@ class CoffeeShopAgent(AgentBase):
                     f"Sorry, we cannot take ${said} -- the tins are set up "
                     f"for {catalog.donation_choices()}. Which would you like?"
                 )
-            _r = FunctionResult(spoken)  # refusal
+            _r = spoken_result(spoken)  # refusal
             _r.swml_user_event(state.event(call_id, "donate", _r.response, refused=True, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
             return _r
 
@@ -394,7 +455,7 @@ class CoffeeShopAgent(AgentBase):
         new_state = state.add_item(call_id, water, 1,
                                    f"donation ${tier:.0f}", unit_price=tier)
         running = state.total(new_state)
-        result = FunctionResult(
+        result = spoken_result(
             f"Thank you -- ${tier:.2f} for {catalog.DONATION_CAUSE}, and the "
             f"water is on us. That is ${running:.2f} altogether."
         )
@@ -418,11 +479,11 @@ class CoffeeShopAgent(AgentBase):
         state.note_tool(call_id, "review_order")
         current = state.get(call_id)
         if not current.get("items"):
-            _r = FunctionResult("Nothing on the order yet. What can I get you?")  # refusal
+            _r = spoken_result("Nothing on the order yet. What can I get you?")  # refusal
             _r.swml_user_event(state.event(call_id, "review_order", _r.response, refused=True, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
             return _r
         running = state.total(current)
-        _r = FunctionResult(
+        _r = spoken_result(
             f"You have {state.summary(current)}, ${running:.2f} total."
         )
         _r.swml_user_event(state.event(call_id, "review_order", _r.response, refused=False, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
@@ -438,6 +499,21 @@ class CoffeeShopAgent(AgentBase):
             },
             "required": ["name"],
         },
+        # An added item lets the model call one more tool before it speaks,
+        # so place_order could follow an item the caller just named. The gate
+        # asks whether the caller has said the order is finished.
+        gates=[SemanticGate(
+            "In `conversation`, did the caller's most recent turn say their "
+            "order is finished, either by saying that is everything, or by "
+            "agreeing when the assistant had just asked whether to place or "
+            "ring up the order, or by giving their name when the assistant had "
+            "just asked for it to finish the order?",
+            threshold=0.8,
+            on_fail=refused("place_order", "the caller hasn't said the order is finished."),
+            true_means="The caller said that's everything, agreed to ring it up, or gave their name to finish.",
+            false_means="The caller hasn't spoken since being asked, or is still ordering, or said something else.",
+            id="caller_finished_order",
+        )],
     )
     def place_order(self, args, raw_data):
         """Finalise and give the pickup time. Use only once the caller has said that is everything. (generated: checkout behaviour)."""
@@ -450,7 +526,7 @@ class CoffeeShopAgent(AgentBase):
         # number instead of submitting twice.
         placed, is_new = state.place(call_id)
         if placed is None:
-            _r = FunctionResult(  # refusal
+            _r = spoken_result(  # refusal
                 "There is nothing on the order yet. What can I get started for you?"
             )
             _r.swml_user_event(state.event(call_id, "place_order", _r.response, refused=True, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
@@ -460,7 +536,7 @@ class CoffeeShopAgent(AgentBase):
         running = state.total(placed)
         number = placed["order_number"]
         if not is_new:
-            _r = FunctionResult(  # refusal
+            _r = spoken_result(  # refusal
                 f"That order is already in - number {number}, ${running:.2f}."
             )
             _r.swml_user_event(state.event(call_id, "place_order", _r.response, refused=True, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
@@ -472,7 +548,7 @@ class CoffeeShopAgent(AgentBase):
             f"{greeting}That is {state.summary(placed)}, ${running:.2f} total. "
             f"Your order number is {number}, ready in about {ready} minutes."
         )
-        result = FunctionResult(spoken)
+        result = spoken_result(spoken)
         result.update_global_data({
             "order_number": number,
             "order_total": f"{running:.2f}",
