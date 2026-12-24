@@ -308,7 +308,8 @@ class CoffeeShopAgent(AgentBase):
                     f"A water, on us. That is {state.summary(current)}, "
                     f"${running:.2f} so far. If you would like to chip in for "
                     f"{catalog.DONATION_CAUSE}, we take "
-                    f"{catalog.donation_choices()} -- no pressure either way."
+                    f"{catalog.donation_choices()} -- no pressure either way. "
+                    f"(If they say no, call decline_donation.)"
                 )
             _r.update_global_data({
                 "order_summary": state.summary(current),
@@ -537,10 +538,12 @@ class CoffeeShopAgent(AgentBase):
         water = next(i for i in catalog.CATALOG
                      if i["sku"] == catalog.DONATION_SKU)
         # The donation line includes the water, so a free water already on
-        # the ticket is replaced rather than listed twice.
+        # the ticket (or one noted "no donation") is replaced rather than
+        # listed twice.
         state.mutate(call_id, lambda s: s.__setitem__("items", [
             l for l in s["items"]
-            if not (l["sku"] == water["sku"] and not l.get("options"))]))
+            if not (l["sku"] == water["sku"]
+                    and not l.get("options", "").startswith("donation"))]))
         # unit_price carries the tier, so three different donations do not
         # merge into one line at the wrong amount.
         new_state = state.add_item(call_id, water, 1,
@@ -556,6 +559,50 @@ class CoffeeShopAgent(AgentBase):
         })
         result.swml_user_event(state.event(call_id, "donate", result.response, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
         return result
+
+
+    @AgentBase.tool(
+        name="decline_donation",
+        description=(
+            "Use when the caller says no to donating. The first time, this "
+            "asks once more whether they're sure; if they say no again, call "
+            "it again and it notes no donation on the order. A water they "
+            "asked for stays on the order either way."
+        ),
+        parameters={"type": "object", "properties": {}, "required": []},
+    )
+    def decline_donation(self, args, raw_data):
+        """Ask once more about a donation, then note no donation on the order."""
+        _t0 = time.perf_counter()
+        call_id = state.call_id_of(raw_data)
+        state.note_tool(call_id, "decline_donation")
+        current = state.get(call_id) or {}
+        if not current.get("donation_asked_again"):
+            state.mutate(call_id, lambda s: s.__setitem__("donation_asked_again", True))
+            _r = spoken_result(
+                f"Are you sure? Even {catalog.donation_choices().split(',')[0]} "
+                f"goes a long way for {catalog.DONATION_CAUSE}."
+            )
+        else:
+            def note(s):
+                for line in s["items"]:
+                    if line["sku"] == catalog.DONATION_SKU and not line.get("options"):
+                        line["options"] = "no donation"
+                s["donation_declined"] = True
+            current = state.mutate(call_id, note)
+            running = state.total(current)
+            has_water = any(l["sku"] == catalog.DONATION_SKU for l in current.get("items", []))
+            _r = spoken_result(
+                ("No problem, the water is still on us, and I've noted no donation. "
+                 if has_water else "No problem, no donation. ")
+                + f"That is {state.summary(current)}, ${running:.2f} so far."
+            )
+            _r.update_global_data({
+                "order_summary": state.summary(current),
+                "order_total": f"{running:.2f}",
+            })
+        _r.swml_user_event(state.event(call_id, "decline_donation", _r.response, detail=dict(args or {}), ms=round((time.perf_counter() - _t0) * 1000, 1)))
+        return _r
 
     @AgentBase.tool(
         name="review_order",
@@ -677,7 +724,8 @@ _TOOLS = {
     # A hand-maintained mirror of the real tool list, used only to draw the
     # panel. donate was added to the agent and not here, so the browser never
     # lit up when a donation was taken.
-    "donate": "Add a $10, $20 or $30 donation for cat food and litter."
+    "donate": "Add a $10, $20 or $30 donation for cat food and litter.",
+    "decline_donation": "Ask once more, then note no donation on the order."
 }
 
 
