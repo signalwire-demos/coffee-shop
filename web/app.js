@@ -556,8 +556,26 @@ async function connect() {
       }
     } catch (_) {}
 
-    if (currentCall && typeof currentCall.on === 'function') {
-      currentCall.on('destroy', () => hangup(true));
+    // When the agent hangs up, the page has to notice. The v4 SDK has no
+    // .on('destroy'); the call's lifecycle is its status$ stream, and the
+    // SDK can complete that stream on teardown without a final status, so
+    // completion ends the call too. Without this the page stayed on
+    // "Connected" after the agent said goodbye and the line had closed.
+    if (currentCall && currentCall.status$) {
+      let ended = false;
+      const endedRemotely = (why) => {
+        if (ended) return;
+        ended = true;
+        logEvent(`call ended by the agent (${why})`);
+        setTimeout(() => hangup(true), 0);
+      };
+      subscriptions.push(currentCall.status$.subscribe({
+        next: (status) => {
+          if (status === 'disconnected' || status === 'failed' || status === 'destroyed') endedRemotely(status);
+        },
+        complete: () => endedRemotely('complete'),
+        error: () => endedRemotely('error'),
+      }));
     }
   } catch (err) {
     console.error(err);
