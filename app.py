@@ -71,6 +71,43 @@ def said(word, raw_data):
     pattern = r"\b" + re.escape(word.lower()) + r"\b"
     return any(re.search(pattern, text) for text in turns)
 
+
+def _near(text, first, second, gap):
+    """`first` then `second` in text, at most `gap` words apart."""
+    return re.search(r"\b%s\b(?:\W+\w+){0,%d}?\W+%s\b"
+                     % (re.escape(first), gap, re.escape(second)), text) is not None
+
+
+def said_size_for(size, item_name, raw_data):
+    """Whether the caller chose `size` for this item, not for another one.
+
+    A size counts when the caller said it beside the item ("a large latte",
+    "the latte, large"), or answered a size question about this item ("What
+    size latte?" "Medium."). On a test call, "Medium." for the latte also
+    went on the cold brew ordered in the same breath; that size was never
+    said for the cold brew. True when there is no transcript to check.
+    """
+    turns = latest_turns(raw_data)
+    if turns is None or not size:
+        return True
+    caller, before = turns
+    size, item = size.lower(), item_name.lower()
+    if not re.search(r"\b%s\b" % re.escape(size), caller):
+        # Not said now: only a yes to the assistant offering exactly this
+        # size, not to "small, medium or large?".
+        sizes_offered = sum(bool(re.search(r"\b%s\b" % w, before)) for w in ("small", "medium", "large"))
+        return sizes_offered == 1 and (_near(before, size, item, 1) or _near(before, item, size, 1))
+    # Beside the item: "large latte", "large iced latte", "latte, large".
+    # A wider gap lets "a large latte and a cold brew" size the cold brew.
+    if _near(caller, size, item, 1) or _near(caller, item, size, 1):
+        return True
+    # The size alone ("Medium.") answers the question just asked, so it
+    # belongs to the item that question was about, and only if the caller
+    # didn't name a different item with it.
+    return item in before and item not in caller and not any(
+        other in caller for other in ("latte", "cappuccino", "cold brew", "chai", "drip", "coffee"))
+
+
 # Dokku sets APP_URL to the app's public https URL but not SWML_PROXY_URL_BASE,
 # which is the one the SDK builds its webhook URLs from. Fall back to it here,
 # before the agent is constructed, so a deploy needs no per-app config.
@@ -299,9 +336,9 @@ class CoffeeShopAgent(AgentBase):
 
         given_opt = args.get("size")
         # Models fill in a size whether or not the caller gave one (a test
-        # call got "small" for every drink). One the caller didn't say is
-        # treated as missing, so the tool asks below.
-        if given_opt and not said(given_opt, raw_data):
+        # call got "small" for every drink). One the caller didn't choose for
+        # this item is treated as missing, so the tool asks below.
+        if given_opt and item and not said_size_for(given_opt, item["name"], raw_data):
             given_opt = None
         ok, chosen, allowed, surcharge = catalog.validate_option("size", given_opt, item)
         ignored_opt = bool(given_opt) and not allowed
