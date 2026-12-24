@@ -2,6 +2,7 @@
 Generated from the cinebot pattern.
 """
 import os
+import re
 import time
 import threading
 from signalwire import AgentBase, AgentServer, FunctionResult
@@ -39,6 +40,37 @@ def refused(name, why):
     """What the model gets when a gate stops a tool: it was not run, and why."""
     return FunctionResult(f"{name} was not run: {why}").back_to_back_functions(False)
 
+
+def latest_turns(raw_data):
+    """(caller's latest turn, the assistant turn just before it), lowercased,
+    from the transcript the platform sends with swaig_post_conversation.
+    None when no transcript came with the request."""
+    log = (raw_data or {}).get("call_log")
+    if not isinstance(log, list):
+        return None
+    caller, before = None, ""
+    for entry in reversed(log):
+        if not isinstance(entry, dict) or not isinstance(entry.get("content"), str):
+            continue
+        role = str(entry.get("role", "")).lower()
+        if caller is None and role == "user":
+            caller = entry["content"].lower()
+        elif caller is not None and role == "assistant":
+            before = entry["content"].lower()
+            break
+    return None if caller is None else (caller, before)
+
+
+def said(word, raw_data):
+    """Whether the caller said `word` in their latest turn, or agreed to the
+    assistant's question just before it that named it. True when there is no
+    transcript to check: without one, trust the model as before."""
+    turns = latest_turns(raw_data)
+    if turns is None or not word:
+        return True
+    pattern = r"\b" + re.escape(word.lower()) + r"\b"
+    return any(re.search(pattern, text) for text in turns)
+
 # Dokku sets APP_URL to the app's public https URL but not SWML_PROXY_URL_BASE,
 # which is the one the SDK builds its webhook URLs from. Fall back to it here,
 # before the agent is constructed, so a deploy needs no per-app config.
@@ -59,6 +91,9 @@ class CoffeeShopAgent(AgentBase):
         # Pinned so every demo in the fleet answers on the same model.
         # Unset would mean the platform chooses, which can differ per call.
         self.set_params({"ai_model": "gpt-6-luna"})
+        # Put the transcript on every SWAIG request, so add_to_order and
+        # get_name can check a size or name against what the caller said.
+        self.set_param("swaig_post_conversation", True)
         self.set_post_prompt("Summarise the call in two sentences: what the caller ordered, anything you could not do, and how it ended.")
         # If the AI session ends with the call still up, nothing hangs it up
         # and the caller sits on an open line. On the SDK's production
@@ -95,8 +130,14 @@ class CoffeeShopAgent(AgentBase):
         before = state.get(call_id) or {}
         had_name = (before.get("customer") or "").strip()
         has_items = bool(before.get("items"))
-        state.note_name(call_id, args.get("name"))
         given_name = (args.get("name") or "").strip()
+        # A test call recorded "unknown" for a caller who had only said
+        # "that's everything". Only a name the caller said goes on the ticket.
+        if given_name and not said(given_name, raw_data):
+            _r = spoken_result("What name should I put on the order?")  # refusal
+            _r.swml_user_event(state.event(call_id, "get_name", _r.response, refused=True, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
+            return _r
+        state.note_name(call_id, args.get("name"))
         if not given_name:
             _r = spoken_result("Sorry, I did not catch the name. What is it?")  # refusal
             _r.swml_user_event(state.event(call_id, "get_name", _r.response, refused=True, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
@@ -257,6 +298,11 @@ class CoffeeShopAgent(AgentBase):
             return _r
 
         given_opt = args.get("size")
+        # Models fill in a size whether or not the caller gave one (a test
+        # call got "small" for every drink). One the caller didn't say is
+        # treated as missing, so the tool asks below.
+        if given_opt and not said(given_opt, raw_data):
+            given_opt = None
         ok, chosen, allowed, surcharge = catalog.validate_option("size", given_opt, item)
         ignored_opt = bool(given_opt) and not allowed
         if not ok:
