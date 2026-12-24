@@ -288,15 +288,32 @@ class CoffeeShopAgent(AgentBase):
             _r.swml_user_event(state.event(call_id, "add_to_order", _r.response, refused=True, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
             return _r
 
-        # Water is free, so there is nothing to add to the order. What we ask
-        # for instead is a donation, and that is a separate tool with a fixed
-        # set of amounts -- never an open ended "how much?".
+        # Water is free. It goes on the ticket at $0 so the caller sees it
+        # there (a test call asked three times and was told at the end it
+        # wasn't on the order), and the donation is offered without pressure.
+        # The donation is a separate tool with a fixed set of amounts --
+        # never an open ended "how much?" -- and its line includes the water.
         if catalog.is_donation(item):
-            _r = spoken_result(
-                f"The water is free, help yourself. If you would like to "
-                f"chip in for {catalog.DONATION_CAUSE}, we take "
-                f"{catalog.donation_choices()} -- no pressure either way."
-            )
+            current = state.get(call_id) or {}
+            if any(l["sku"] == item["sku"] for l in current.get("items", [])):
+                running = state.total(current)
+                _r = spoken_result(
+                    f"The water is already on your ticket. That is "
+                    f"{state.summary(current)}, ${running:.2f} so far."
+                )
+            else:
+                current = state.add_item(call_id, item, 1, "", unit_price=0.0)
+                running = state.total(current)
+                _r = spoken_result(
+                    f"A water, on us. That is {state.summary(current)}, "
+                    f"${running:.2f} so far. If you would like to chip in for "
+                    f"{catalog.DONATION_CAUSE}, we take "
+                    f"{catalog.donation_choices()} -- no pressure either way."
+                )
+            _r.update_global_data({
+                "order_summary": state.summary(current),
+                "order_total": f"{running:.2f}",
+            })
             _r.swml_user_event(state.event(call_id, "add_to_order", _r.response, detail=dict(args), ms=round((time.perf_counter() - _t0) * 1000, 1)))
             return _r
 
@@ -519,6 +536,11 @@ class CoffeeShopAgent(AgentBase):
 
         water = next(i for i in catalog.CATALOG
                      if i["sku"] == catalog.DONATION_SKU)
+        # The donation line includes the water, so a free water already on
+        # the ticket is replaced rather than listed twice.
+        state.mutate(call_id, lambda s: s.__setitem__("items", [
+            l for l in s["items"]
+            if not (l["sku"] == water["sku"] and not l.get("options"))]))
         # unit_price carries the tier, so three different donations do not
         # merge into one line at the wrong amount.
         new_state = state.add_item(call_id, water, 1,
