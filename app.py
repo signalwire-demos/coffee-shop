@@ -151,7 +151,7 @@ class CoffeeShopAgent(AgentBase):
 
     @AgentBase.tool(
         name="add_to_order",
-        description="Add an item. Drinks are priced by size, so pass size for drinks; pass quantity for more than one. Use every time the caller names something they want, once per item.",
+        description="Add an item. Drinks are priced by size: pass the size the caller said, or leave it out and the tool asks them. Pass quantity for more than one. Use every time the caller names something they want, once per item.",
         parameters={
             "type": "object",
             "properties": {
@@ -162,32 +162,18 @@ class CoffeeShopAgent(AgentBase):
                 },
                 "size": {
                     "type": "string",
-                    "description": "small, medium or large (drinks only)",
+                    "description": "small, medium or large: only a size the caller said. Leave it out if they didn't say one; the tool asks.",
                     "enum": ["small", "medium", "large"],
                 },
                 "quantity": {"type": "string", "description": "how many, e.g. 2"},
             },
             "required": ["drink"],
         },
-        # Every tool is offered from the first turn, so the model could answer
-        # its own greeting with an item nobody ordered. The gate asks a
-        # decision model, before the platform runs add_to_order, whether the
-        # caller asked for this item. A caller who names three things and is
-        # then asked which size has answered with a size, not the items, so an
-        # earlier turn counts while the assistant is still working through it.
-        gates=[SemanticGate(
-            "In `conversation`, did the caller ask for the item given as "
-            "`drink` in `proposed_function`, by naming it or by saying yes "
-            "when the assistant offered or read back exactly that item? Count "
-            "the caller's most recent turn, and an earlier turn only while the "
-            "assistant has been asking follow-up questions about the items "
-            "named in it, such as which size.",
-            threshold=0.8,
-            on_fail=refused("add_to_order", "the caller hasn't asked for that item."),
-            true_means="The caller asked for this item in their latest turn, or in the order they are still giving.",
-            false_means="The caller hasn't spoken, or hasn't asked for this item, or only the assistant suggested it.",
-            id="caller_asked_for_item",
-        )],
+        # No semantic gate here. One was tried, and on a test call it
+        # refused the second and third items of "a large latte, a blueberry
+        # muffin and a cold brew" and a plain "I want the cat paw cookie",
+        # while catching nothing: adding is undone by remove_from_order, and
+        # place_order, which commits the order, is gated.
     )
     def add_to_order(self, args, raw_data):
         """Add an item. Drinks are priced by size, so pass size for drinks; pass quantity for more than one. Use every time the caller names something they want, once per item. (generated: add behaviour)."""
